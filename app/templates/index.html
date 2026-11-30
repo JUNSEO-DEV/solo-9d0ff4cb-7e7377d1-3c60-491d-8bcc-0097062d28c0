@@ -44,6 +44,12 @@
             <option value="1">1 · 失败</option>
           </select>
         </label>
+        <label>主容器时限（秒）
+          <input name="main_timeout_s" type="number" min="1" step="1" value="300">
+        </label>
+        <label>边车时限（秒）
+          <input name="sidecar_timeout_s" type="number" min="1" step="1" value="180">
+        </label>
         <label class="check">
           <input type="checkbox" name="upload_fail_once">
           模拟上传失败（首次上传失败，可重传）
@@ -51,7 +57,7 @@
       </div>
       <div class="actions">
         <button type="submit" class="primary">启动 Job</button>
-        <span class="hint">同一轮内先成功退出、再完整上传才发布；失败轮次文件不发布。</span>
+        <span class="hint">同一轮内先成功退出、再完整上传才发布；超时只记录、不阻断交付。重跑按最初填写的时限重新计时。</span>
       </div>
     </form>
   </section>
@@ -75,7 +81,12 @@
       <span class="badge"></span>
     </div>
     <div class="run-meta"></div>
+    <div class="timeout-box"></div>
     <div class="run-actions"></div>
+    <details class="run-history">
+      <summary>历史轮次</summary>
+      <div class="history-body"></div>
+    </details>
     <details class="run-log">
       <summary>事件日志</summary>
       <ol></ol>

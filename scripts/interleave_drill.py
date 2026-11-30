@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import random
 import tempfile
+import time
 from pathlib import Path
 
 from app.sample import render_reconciliation
@@ -49,7 +50,15 @@ def main(argv=None) -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         store = RunStore(tmp)
-        run = store.create_run(filename="recon.csv", lines=64, plan={"order": "sidecar_first"})
+        run = store.create_run(
+            filename="recon.csv",
+            lines=64,
+            plan={
+                "order": "sidecar_first",
+                "main_timeout_s": 60,
+                "sidecar_timeout_s": 60,
+            },
+        )
         print(f"run {run.run_id} start plan={run.plan}")
 
         # Attempt 1: produce + start upload, then the main container FAILS
@@ -58,9 +67,13 @@ def main(argv=None) -> int:
         job1 = store.claim_sidecar()
         assert job1 and job1.attempt == 1
         stage(store, job1)
+        # Attempt 1's main container overran its deadline; the segment is
+        # recorded even though nobody was reading the page at the time.
+        run.main_deadline.deadline_wall = time.time() - 1
+        assert store.timeout_report(run.run_id)["main"]["timed_out"]
         store.main_exit(run.run_id, 1, attempt_token=run.attempt_token)
         assert run.phase.value == "main_failed"
-        print("attempt 1: main failed; upload result now late")
+        print("attempt 1: main failed late; upload result now late")
 
         # Rerun immediately -> attempt 2. The old upload token is stale.
         assert store.rerun(run.run_id)["accepted"]
@@ -74,6 +87,9 @@ def main(argv=None) -> int:
         print("late attempt-1 upload ignored:", late["reason"])
 
         # Attempt 2: produce, main succeeds, upload is injected to fail once.
+        # The producer must claim the new attempt first: that is when the main
+        # container's deadline clock starts.
+        assert store.claim_producer() is not None
         run.plan["upload_fail_remaining"] = 1
         produce(store, run)
         store.main_exit(run.run_id, 0, attempt_token=run.attempt_token)
@@ -108,6 +124,40 @@ def main(argv=None) -> int:
         assert store.download_path(other.run_id, run.download_token or "") is None
         print("cross-run download token rejected")
 
+        # -- timeout storyline -------------------------------------------
+        # Attempt 1 overran its main deadline; the segment was archived with
+        # the attempt on rerun and is still readable.
+        st_main = run.history[0]["timeouts"]["main"]
+        assert st_main["spans"], st_main
+        print("attempt 1 main timeout segment kept after rerun:", st_main["spans"])
+
+        # A fresh timeline: the run is published, so *both* clocks are finished
+        # and can no longer be extended until a new attempt exists.
+        assert store.extend_timeout(run.run_id, "main", 60)["accepted"] is False
+        assert store.extend_timeout(run.run_id, "sidecar", 60)["accepted"] is False
+        print("finished clocks refuse extension")
+
+        # A separate demo run shows the extend -> clear -> re-overrun cycle on a
+        # live clock, exactly as the console drives it.
+        demo = store.create_run(
+            filename="recon.csv",
+            lines=4,
+            plan={"order": "main_first", "main_timeout_s": 60, "sidecar_timeout_s": 60},
+        )
+        assert store.claim_producer() is not None
+        demo.main_deadline.deadline_wall = time.time() - 1
+        report = store.timeout_report(demo.run_id)
+        assert report["main"]["timed_out"] and len(report["main"]["spans"]) == 1
+        ext = store.extend_timeout(demo.run_id, "main", 3600)
+        assert ext["accepted"] and ext["timed_out"] is False
+        report = store.timeout_report(demo.run_id)
+        assert len(report["main"]["spans"]) == 1
+        assert report["main"]["spans"][0]["ended"]
+        demo.main_deadline.deadline_wall = time.time() - 1
+        report = store.timeout_report(demo.run_id)
+        assert len(report["main"]["spans"]) == 2
+        print("extension ended the first segment; second overrun made a new one")
+
         # Random 30-step replay: interleave produce/exit/claim/complete at
         # random order, then assert the invariants hold at the end.
         for step in range(30):
@@ -130,7 +180,7 @@ def main(argv=None) -> int:
                     store.rerun(run.run_id)
                 elif op == "retry":
                     store.retry_upload(run.run_id)
-            except Exception as exc:  # noqa: BLE001 - the drill should never crash
+            except Exception as exc:
                 print(f"step {step} {op} raised {type(exc).__name__}: {exc}")
                 raise
 

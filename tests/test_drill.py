@@ -392,8 +392,8 @@ def test_failed_attempt_file_is_quarantined_not_reused(store):
 # HTTP transport parity for the worker API
 # ---------------------------------------------------------------------------
 def test_worker_api_requires_token_and_round_trips(make_app, tmp_path):
-    from app.workers import ApiClient
     from app.sample import render_reconciliation
+    from app.workers import ApiClient
 
     app = make_app(scheduler=False)
     with app.test_client() as client:
@@ -526,3 +526,316 @@ def test_worker_endpoints_reject_missing_token(make_app):
         client.post(f"/api/jobs/{created['run_id']}/exit", json={"exit_code": 0}).status_code
         == 401
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-side delivery timeouts
+# ---------------------------------------------------------------------------
+def _force_overdue(clock, seconds_ago=1.0):
+    """Pretend the clock's deadline already passed (deterministic, no sleeping)."""
+    now = time.time()
+    clock.started_wall = now - clock.timeout_s - seconds_ago
+    clock.deadline_wall = now - seconds_ago
+
+
+def _produce_only(store, run):
+    """Register the produced file without an exit (starts the sidecar clock)."""
+    return _produce(store, run)
+
+
+def test_timeout_clocks_start_on_dispatch_and_source_registration(store):
+    run = store.create_run(
+        filename="recon.csv",
+        lines=5,
+        plan={"order": "main_first", "main_timeout_s": 30, "sidecar_timeout_s": 12},
+    )
+    assert run.main_deadline.started is False
+    assert run.sidecar_deadline.started is False
+
+    job = store.claim_producer()
+    assert job["run_id"] == run.run_id
+    assert run.main_deadline.started is True
+    # The sidecar clock starts only when the source file is registered.
+    assert run.sidecar_deadline.started is False
+
+    _produce(store, run)
+    assert run.sidecar_deadline.started is True
+    report = store.timeout_report(run.run_id)
+    assert report["main"]["timeout_s"] == 30
+    assert report["sidecar"]["timeout_s"] == 12
+    assert report["main"]["status"] == "running"
+
+
+def test_overdue_read_without_anyone_watching_creates_a_span(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs",
+        json={"order": "main_first", "main_timeout_s": 60, "sidecar_timeout_s": 60},
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _produce(store, run)
+
+    # Nobody polls for a while; the deadline passes.
+    _force_overdue(run.main_deadline)
+    _force_overdue(run.sidecar_deadline)
+
+    # A read alone materializes the timeout record.
+    report = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert report["main"]["timed_out"] is True
+    assert report["sidecar"]["timed_out"] is True
+    assert len(report["main"]["spans"]) == 1
+    assert report["main"]["spans"][0]["open"] is True
+    assert report["main"]["spans"][0]["started"].endswith("Z")
+
+    # Re-reading does not duplicate the span.
+    again = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert len(again["main"]["spans"]) == 1
+
+    # The run's own JSON also carries the timeout view.
+    listed = client.get(f"/api/runs/{run_id}").get_json()
+    assert listed["timeouts"]["main"]["timed_out"] is True
+    assert listed["has_timeout_record"] is True
+
+
+def test_timeout_does_not_block_delivery(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs", json={"order": "sidecar_first", "main_timeout_s": 60, "sidecar_timeout_s": 60}
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _produce(store, run)
+    _force_overdue(run.main_deadline)
+    _force_overdue(run.sidecar_deadline)
+    assert client.get(f"/api/runs/{run_id}/timeouts").get_json()["main"]["timed_out"]
+
+    # A late main exit still delivers, as long as the other delivery conditions
+    # (upload complete) are met. The probe read above saw the timeout; reading
+    # the run again must still show the recorded span even though no side is
+    # *currently* past its deadline.
+    upload = store.claim_sidecar()
+    _stage(store, upload, store.producer_path(run).read_bytes())
+    assert store.complete_upload(upload, success=True)["accepted"]
+    assert store.main_exit(run_id, 0, attempt_token=run.attempt_token)["accepted"]
+    assert run.downloadable is True
+    final = client.get(f"/api/runs/{run_id}").get_json()
+    assert final["phase"] == "published"
+    assert final["has_timeout_record"] is True
+    assert final["timeouts"]["main"]["spans"]
+    assert final["timeouts"]["sidecar"]["spans"]
+    assert client.get(final["download_url"]).status_code == 200
+
+
+def test_extension_ends_current_timeout_and_reoverrun_starts_new_span(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs", json={"order": "main_first", "main_timeout_s": 60, "sidecar_timeout_s": 60}
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _produce(store, run)
+    _force_overdue(run.main_deadline)
+    first = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert len(first["main"]["spans"]) == 1 and first["main"]["spans"][0]["open"]
+
+    # Extend into the future: the current timeout span ends.
+    ext = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": 120}
+    )
+    assert ext.status_code == 200, ext.get_json()
+    after_ext = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert after_ext["main"]["timed_out"] is False
+    assert len(after_ext["main"]["spans"]) == 1
+    assert after_ext["main"]["spans"][0]["open"] is False
+    assert after_ext["main"]["spans"][0]["ended"]
+    assert after_ext["main"]["extension_s"] == 120
+
+    # Overrunning the *new* deadline records a second, separate span.
+    _force_overdue(run.main_deadline)
+    second = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert second["main"]["timed_out"] is True
+    assert len(second["main"]["spans"]) == 2
+    assert second["main"]["spans"][1]["open"] is True
+    assert second["main"]["spans"][0]["ended"] != second["main"]["spans"][1]["started"]
+
+    # The sidecar clock was not touched.
+    assert second["sidecar"]["timed_out"] is False
+
+
+def test_extension_that_does_not_clear_the_overrun_keeps_one_span(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs", json={"order": "main_first", "main_timeout_s": 60}
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _force_overdue(run.main_deadline, seconds_ago=30)  # 30s past the deadline
+    client.get(f"/api/runs/{run_id}/timeouts")
+
+    ext = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": 10}
+    ).get_json()
+    assert ext["accepted"] is True
+    assert ext["timed_out"] is True  # 10s added but still 20s past the deadline
+    report = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert report["main"]["timed_out"] is True
+    assert len(report["main"]["spans"]) == 1
+    assert report["main"]["spans"][0]["open"] is True
+
+
+def test_extension_is_refused_without_started_timed_side(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post("/api/runs", json={"order": "main_first"}).get_json()["run_id"]
+    # The main clock starts only when dispatched.
+    resp = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": 10}
+    )
+    assert resp.status_code == 409
+    assert "not started" in resp.get_json()["reason"]
+
+    bad = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "nope", "seconds": 10}
+    )
+    assert bad.status_code == 409
+
+    neg = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": -5}
+    )
+    assert neg.status_code == 400
+
+
+def test_late_extension_cannot_touch_the_next_round(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs", json={"order": "main_first", "main_timeout_s": 60}
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _produce(store, run, exit_code=1)  # main fails, sidecar clock closed
+    assert run.phase.value == "main_failed"
+
+    # Attempt 1's sidecar deadline is closed; an extension must not leak into
+    # the round that has not started yet.
+    resp = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "sidecar", "seconds": 300}
+    )
+    assert resp.status_code == 409
+    assert "closed" in resp.get_json()["reason"]
+
+    # Attempt 1 is closed entirely once a rerun starts.
+    assert client.post(f"/api/runs/{run_id}/rerun").status_code == 200
+    assert run.main_deadline.extension_s == 0
+
+    late = client.post(
+        f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": 300}
+    )
+    assert late.status_code == 409
+    assert "not started" in late.get_json()["reason"]  # attempt 2 unaffected
+    assert run.main_deadline.extension_s == 0
+
+
+def test_timeout_after_upload_success_is_refused(store):
+    run = _make_run(store, plan={"order": "sidecar_first", "sidecar_timeout_s": 60})
+    _produce(store, run)
+    job = store.claim_sidecar()
+    _stage(store, job, store.producer_path(run).read_bytes())
+    assert store.complete_upload(job, success=True)["accepted"]
+    assert run.sidecar_deadline.finished_at is not None
+    resp = store.extend_timeout(run.run_id, "sidecar", 30)
+    assert resp["accepted"] is False
+    assert run.sidecar_deadline.extension_s == 0
+
+
+def test_rerun_restarts_original_timeouts_and_keeps_old_round(make_app):
+    app = make_app(scheduler=False)
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs",
+        json={"order": "main_first", "main_timeout_s": 45, "sidecar_timeout_s": 20},
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _force_overdue(run.main_deadline)
+    # Read while still live: this records attempt 1's timeout span.
+    client.get(f"/api/runs/{run_id}/timeouts")
+    assert run.main_deadline.spans and run.main_deadline.spans[-1].is_open
+    # Extend before the exit; attempt 1 then fails late.
+    client.post(f"/api/runs/{run_id}/timeout/extend", json={"side": "main", "seconds": 90})
+    _produce(store, run, exit_code=1)  # attempt 1 fails
+    attempt1_report = client.get(f"/api/runs/{run_id}/timeouts").get_json()
+    assert attempt1_report["main"]["spans"]
+
+    assert client.post(f"/api/runs/{run_id}/rerun").status_code == 200
+    run = store.get(run_id)
+    assert run.attempt == 2
+    # Fresh clocks, original timeout values, no carried-over extension.
+    assert run.main_deadline.started is False
+    assert run.main_deadline.timeout_s == 45
+    assert run.main_deadline.extension_s == 0
+    assert run.sidecar_deadline.timeout_s == 20
+
+    # The old round is kept with its full timeline.
+    assert len(run.history) == 1
+    old = run.history[0]["timeouts"]
+    assert old["main"]["spans"] == attempt1_report["main"]["spans"]
+    assert old["main"]["extension_s"] == 90
+    listed = client.get(f"/api/runs/{run_id}").get_json()
+    assert listed["timeouts"]["attempt"] == 2
+    assert listed["has_timeout_record"] is True
+
+
+def test_timeout_after_successful_upload_before_main_exit(store):
+    """Sidecar finishing closes its clock; the main clock keeps running."""
+    run = _make_run(store, plan={"order": "sidecar_first", "main_timeout_s": 60})
+    store.claim_producer()
+    _produce(store, run)  # sidecar clock starts
+    job = store.claim_sidecar()
+    _stage(store, job, store.producer_path(run).read_bytes())
+    store.complete_upload(job, success=True)
+    assert run.phase.value == "awaiting_main"
+    assert run.sidecar_deadline.finished_at is not None
+
+    _force_overdue(run.main_deadline)
+    store.timeout_report(run.run_id)
+    assert run.main_deadline.spans and run.main_deadline.spans[-1].is_open
+    assert run.sidecar_deadline.spans == []
+
+    # Main exits late but cleanly -> publishes; the main clock is finished and
+    # the overrun segment ends at that moment (it stays on record).
+    store.main_exit(run.run_id, 0, attempt_token=run.attempt_token)
+    assert run.downloadable is True
+    assert run.main_deadline.finished_at is not None
+    assert len(run.main_deadline.spans) == 1
+    assert run.main_deadline.spans[0].ended is not None
+    assert store.timeout_report(run.run_id)["main"]["timed_out"] is False
+
+
+def test_background_ticker_records_timeout_without_any_request(make_app):
+    """The heartbeat materializes an overdue transition with nobody watching."""
+    app = make_app(scheduler=False)  # ticker still runs, workers do not
+    client = app.test_client()
+    run_id = client.post(
+        "/api/runs", json={"order": "main_first", "main_timeout_s": 60}
+    ).get_json()["run_id"]
+    store = app.extensions["store"]
+    run = store.get(run_id)
+    store.claim_producer()
+    _force_overdue(run.main_deadline)
+    store.tick()
+    report = store.timeout_report(run_id)
+    assert report["main"]["timed_out"] is True
+    assert len(report["main"]["spans"]) == 1
+    assert any(e.kind == "timeout-overdue" for e in run.events)

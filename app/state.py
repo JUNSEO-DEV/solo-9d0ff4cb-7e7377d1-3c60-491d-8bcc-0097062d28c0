@@ -24,6 +24,11 @@ Concurrency hazards handled here:
 Every attempt gets an unguessable ``attempt_token``; every upload gets its own
 ``upload_token``. A result must echo both, otherwise it is dropped.
 
+Delivery deadlines are tracked per side (main container / sidecar). They are
+observational: a timeout is recorded with its start/end segments, can be
+extended by the operator while the side is still running, and never blocks the
+delivery rule above.
+
 The module is thread-safe: one RLock per run plus a store-wide RLock. The API
 request handlers are the only writers; container workers interact via the API.
 """
@@ -31,6 +36,7 @@ request handlers are the only writers; container workers interact via the API.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import secrets
@@ -68,10 +74,28 @@ UPLOAD_LEASE_S = 120.0
 # after this many seconds, so a crashed producer cannot park a run forever.
 PRODUCER_LEASE_S = 180.0
 
+# Per-side delivery deadlines. The operator sets both when the sample job is
+# started; the main-container clock starts on its first dispatch and the sidecar
+# clock starts when the source file is registered.
+DEFAULT_MAIN_TIMEOUT_S = 300.0
+DEFAULT_SIDECAR_TIMEOUT_S = 180.0
+
+# One extension request may add at most this much time.
+MAX_TIMEOUT_EXTENSION_S = 7 * 24 * 3600.0
+
 
 def now_iso() -> str:
     return (
         datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def iso_from_epoch(epoch: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch, timezone.utc)
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z")
@@ -131,6 +155,162 @@ class UploadJob:
 
 
 @dataclass
+class TimeoutSpan:
+    """One uninterrupted stretch during which a side ended past its deadline.
+
+    ``started`` is when the side was observed over the line; ``ended`` is None
+    while the span is still open (i.e. the side is timed out right now).
+    """
+
+    started: str
+    deadline: str
+    ended: Optional[str] = None
+    extension_granted: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "started": self.started,
+            "deadline": self.deadline,
+            "ended": self.ended,
+            "open": self.ended is None,
+            "extension_granted": self.extension_granted,
+        }
+
+    @property
+    def is_open(self) -> bool:
+        # A span with no end is open only until its extension ends it.
+        return self.ended is None
+
+
+@dataclass
+class SideDeadline:
+    """One side's deadline clock for one attempt.
+
+    The deadline is a wall-clock epoch (``deadline``) so it can be shown and
+    extended across processes; a monotonic anchor (``started_at``) makes the
+    elapsed/remaining math immune to wall-clock jumps.
+    """
+
+    timeout_s: float
+    started_wall: Optional[float] = None
+    started_mono: Optional[float] = None
+    deadline_wall: Optional[float] = None
+    extension_s: float = 0.0
+    extensions: list[dict[str, Any]] = field(default_factory=list)
+    spans: list[TimeoutSpan] = field(default_factory=list)
+    finished_at: Optional[str] = None
+
+    # -- clock helpers ---------------------------------------------------
+    @property
+    def started(self) -> bool:
+        return self.deadline_wall is not None
+
+    @property
+    def stopped(self) -> bool:
+        """The clock no longer runs: the side met its goal or the attempt ended."""
+        return self.finished_at is not None
+
+    def remaining(self, now: Optional[float] = None) -> Optional[float]:
+        if self.deadline_wall is None:
+            return None
+        anchor = now if now is not None else time.time()
+        return self.deadline_wall - anchor
+
+    def is_overdue(self, now: Optional[float] = None) -> bool:
+        if self.deadline_wall is None or self.stopped:
+            return False
+        anchor = now if now is not None else time.time()
+        return anchor >= self.deadline_wall
+
+    # -- synchronization (caller holds the run lock) ---------------------
+    def sync(self, now: Optional[float] = None) -> None:
+        """Materialize overdue transitions that no request happened to trigger.
+
+        The task master only mutates state; a run with nobody watching still
+        needs its timeout spans to be complete. Every read path (API, worker
+        claim) calls this first, so the record is correct whenever it is read.
+        """
+        if self.deadline_wall is None or self.finished_at is not None:
+            return
+        overdue = self.is_overdue(now)
+        deadline = iso_from_epoch(self.deadline_wall or 0)
+        open_span = self.spans[-1] if self.spans and self.spans[-1].is_open else None
+        if overdue and open_span is None:
+            self.spans.append(TimeoutSpan(deadline, deadline))
+        elif not overdue and open_span is not None:
+            open_span.ended = deadline
+
+    def extend(self, seconds: float, at: str, now: Optional[float] = None) -> bool:
+        """Push the deadline out by ``seconds``; return whether it now lies ahead.
+
+        Landing the deadline in the future ends the current timeout span; if
+        the side overruns the new deadline later, the next check opens a fresh
+        span. An extension too small to clear the current overrun does not end
+        the ongoing timeout. The extension is recorded with its request time so
+        the timeline stays auditable.
+        """
+        if self.deadline_wall is None or self.finished_at is not None:
+            return False
+        anchor = now if now is not None else time.time()
+        new_deadline = self.deadline_wall + float(seconds)
+        into_future = new_deadline > anchor
+        if into_future and self.spans and self.spans[-1].is_open:
+            self.spans[-1].ended = at
+        self.deadline_wall = new_deadline
+        self.extension_s += float(seconds)
+        self.extensions.append({"at": at, "seconds": float(seconds)})
+        return into_future
+
+    def as_dict(self, now: Optional[float] = None) -> dict[str, Any]:
+        anchor = now if now is not None else time.time()
+        remaining = self.remaining(anchor)
+        # A finished clock is never "currently timed out", even if it overran;
+        # the overrun is still visible in ``spans``.
+        timed_out = self.is_overdue(anchor)
+        if self.finished_at is not None:
+            status = "finished"
+        elif self.deadline_wall is None:
+            status = "pending"
+        elif timed_out:
+            status = "timed_out"
+        else:
+            status = "running"
+        return {
+            "timeout_s": self.timeout_s,
+            "status": status,
+            "started": iso_from_epoch(self.started_wall) if self.started_wall else None,
+            "deadline": iso_from_epoch(self.deadline_wall) if self.deadline_wall else None,
+            "finished_at": self.finished_at,
+            "extension_s": self.extension_s,
+            "extensions": list(self.extensions),
+            "remaining_s": (
+                max(0.0, round(remaining, 3))
+                if remaining is not None and self.finished_at is None
+                else None
+            ),
+            "timed_out": timed_out,
+            "spans": [span.as_dict() for span in self.spans],
+        }
+
+
+def _new_side_deadline(timeout_s: float) -> SideDeadline:
+    return SideDeadline(timeout_s=float(timeout_s))
+
+
+def _validate_timeout(value: Any, label: str) -> float:
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} timeout must be a number of seconds")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{label} timeout must be a positive number of seconds")
+    if timeout > MAX_TIMEOUT_EXTENSION_S:
+        raise ValueError(f"{label} timeout is unreasonably large")
+    return timeout
+
+
+
+@dataclass
 class Run:
     run_id: str
     filename: str
@@ -162,6 +342,15 @@ class Run:
     published_at: Optional[str] = None
     download_name: Optional[str] = None
     download_token: Optional[str] = None
+    # Delivery deadlines, one per side. The timeout value is part of the plan
+    # (set when the sample starts, kept across reruns); the clocks are per
+    # attempt and archived into ``history`` when a rerun seals the attempt.
+    main_deadline: SideDeadline = field(
+        default_factory=lambda: _new_side_deadline(DEFAULT_MAIN_TIMEOUT_S)
+    )
+    sidecar_deadline: SideDeadline = field(
+        default_factory=lambda: _new_side_deadline(DEFAULT_SIDECAR_TIMEOUT_S)
+    )
     # archived earlier attempts (sealed on rerun)
     history: list[dict[str, Any]] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
@@ -213,12 +402,51 @@ class Run:
     def log(self, kind: str, detail: str) -> None:
         self.events.append(Event(now_iso(), kind, detail))
 
+    def sync_timeouts(self) -> None:
+        """Materialize overdue transitions, logging each newly opened segment."""
+        before = [len(self.main_deadline.spans), len(self.sidecar_deadline.spans)]
+        self.main_deadline.sync()
+        self.sidecar_deadline.sync()
+        for name, clock, count_before in zip(
+            ("main", "sidecar"), (self.main_deadline, self.sidecar_deadline), before
+        ):
+            if len(clock.spans) > count_before:
+                self.log(
+                    "timeout-overdue",
+                    f"attempt {self.attempt}: {name} passed its deadline "
+                    f"({clock.spans[-1].deadline}); timeout recorded",
+                )
+
+    def timeouts(self) -> dict[str, Any]:
+        """Live per-side timeout view (call ``sync`` on the clocks first)."""
+        return {
+            "attempt": self.attempt,
+            "main": self.main_deadline.as_dict(),
+            "sidecar": self.sidecar_deadline.as_dict(),
+        }
+
+    def has_timeout_record(self) -> bool:
+        """True when this run or any sealed attempt recorded a timeout."""
+        for deadline in (self.main_deadline, self.sidecar_deadline):
+            if deadline.spans:
+                return True
+        return any(
+            attempt.get("timeouts", {}).get("main", {}).get("spans")
+            or attempt.get("timeouts", {}).get("sidecar", {}).get("spans")
+            for attempt in self.history
+        )
+
     def as_dict(self, *, base_url: str = "") -> dict[str, Any]:
-        download_url = None
-        if self.downloadable and self.download_token:
-            download_url = (
-                f"{base_url}/runs/{self.run_id}/download/{self.download_token}"
-            )
+        with self.lock:
+            self.sync_timeouts()
+            download_url = None
+            if self.downloadable and self.download_token:
+                download_url = (
+                    f"{base_url}/runs/{self.run_id}/download/{self.download_token}"
+                )
+            return self._as_dict_locked(base_url=base_url, download_url=download_url)
+
+    def _as_dict_locked(self, *, base_url: str, download_url: Optional[str]) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
             "filename": self.filename,
@@ -244,6 +472,8 @@ class Run:
             "can_rerun": self.can_rerun,
             "lines": self.lines,
             "created_at": self.created_at,
+            "timeouts": self.timeouts(),
+            "has_timeout_record": self.has_timeout_record(),
             "history": list(self.history),
             "events": [e.as_dict() for e in self.events],
         }
@@ -286,6 +516,15 @@ class RunStore:
     ) -> Run:
         if not (0 <= lines <= 200_000):
             raise ValueError("lines must be between 0 and 200000")
+        plan = dict(plan or {})
+        main_timeout = _validate_timeout(
+            plan.get("main_timeout_s", DEFAULT_MAIN_TIMEOUT_S), "main container"
+        )
+        sidecar_timeout = _validate_timeout(
+            plan.get("sidecar_timeout_s", DEFAULT_SIDECAR_TIMEOUT_S), "sidecar"
+        )
+        plan["main_timeout_s"] = main_timeout
+        plan["sidecar_timeout_s"] = sidecar_timeout
         run_id = new_token()[:12]
         (self.runs_dir / run_id / "attempt-1").mkdir(parents=True, exist_ok=False)
         run = Run(
@@ -293,9 +532,11 @@ class RunStore:
             filename=safe_filename(filename),
             lines=int(lines),
             created_at=now_iso(),
-            plan=dict(plan or {}),
+            plan=plan,
             attempt=1,
             attempt_token=new_token(),
+            main_deadline=_new_side_deadline(main_timeout),
+            sidecar_deadline=_new_side_deadline(sidecar_timeout),
         )
         run.log("submitted", "attempt 1 accepted; job dispatched")
         with self._lock:
@@ -312,6 +553,114 @@ class RunStore:
         runs.reverse()  # newest first (insertion order is creation order)
         return [run.as_dict(base_url=base_url) for run in runs]
 
+    # -- deadline bookkeeping -------------------------------------------
+    @staticmethod
+    def _start_clock(clock: SideDeadline, timeout_s: float) -> None:
+        """Start a side's clock once; later calls are idempotent."""
+        if clock.started or clock.stopped:
+            return
+        wall = time.time()
+        clock.timeout_s = float(timeout_s)
+        clock.started_wall = wall
+        clock.started_mono = time.monotonic()
+        clock.deadline_wall = wall + float(timeout_s)
+
+    def _sync_clocks(self, run: Run) -> None:
+        run.sync_timeouts()
+
+    def _finish_clock(self, clock: SideDeadline) -> None:
+        """The side met its goal: stop the clock and close any open overrun.
+
+        The overrun stays on record (``spans`` keeps the segment); closing it
+        just means that side is no longer "currently timed out". Extending a
+        deadline into the future is the other way a segment can end.
+        """
+        clock.sync()
+        if clock.spans and clock.spans[-1].is_open:
+            clock.spans[-1].ended = now_iso()
+        clock.finished_at = clock.finished_at or now_iso()
+
+    def tick(self) -> None:
+        """Materialize timeout transitions for every run (background heartbeat)."""
+        with self._lock:
+            runs = list(self._runs.values())
+        for run in runs:
+            with run.lock:
+                self._sync_clocks(run)
+
+    def timeout_report(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Timeouts for the current attempt, materialized for a reader.
+
+        Works whether or not anyone has the page open: the state is derived
+        from the clocks and written back under the run lock before returning.
+        """
+        run = self.get(run_id)
+        if run is None:
+            return None
+        with run.lock:
+            self._sync_clocks(run)
+            return run.timeouts()
+
+    def extend_timeout(self, run_id: str, side: str, seconds: Any) -> dict[str, Any]:
+        """Add seconds to a side's live deadline.
+
+        Rules:
+        * only the *current* attempt can be extended (a late request aimed at an
+          earlier attempt is refused, never folded into the next round);
+        * the extra time is added until the extension is applied - extension
+          requests are not held one by one;
+        * a side that has already met its goal cannot be extended.
+
+        Extending a deadline that is in the future simply moves it; extending
+        one that has already passed closes the current timeout span and the
+        next overrun starts a fresh span.
+        """
+        side = (side or "").strip().lower()
+        if side not in ("main", "sidecar"):
+            return {"accepted": False, "reason": "side must be main or sidecar"}
+        add = _validate_timeout(seconds, "extension")
+        run = self.get(run_id)
+        if run is None:
+            return {"accepted": False, "reason": "unknown run"}
+        with run.lock:
+            self._sync_clocks(run)
+            if run.is_terminal:
+                return {
+                    "accepted": False,
+                    "reason": f"run is {run.phase.value}; attempt {run.attempt} is closed",
+                }
+            if run.main_exit_code is not None:
+                return {
+                    "accepted": False,
+                    "reason": f"attempt {run.attempt} is closed; extension would apply to the next round",
+                }
+            clock = run.main_deadline if side == "main" else run.sidecar_deadline
+            if clock.stopped:
+                return {
+                    "accepted": False,
+                    "reason": f"{side} already met its delivery goal for attempt "
+                    f"{run.attempt}; extension would apply to the next round",
+                }
+            if not clock.started:
+                return {
+                    "accepted": False,
+                    "reason": f"{side} clock for attempt {run.attempt} has not started yet",
+                }
+            clock.extend(add, now_iso())
+            clock.sync()
+            run.log(
+                "timeout-extended",
+                f"attempt {run.attempt}: {side} deadline extended by {add:g}s; "
+                f"new deadline {iso_from_epoch(clock.deadline_wall)}",
+            )
+            return {
+                "accepted": True,
+                "attempt": run.attempt,
+                "side": side,
+                "deadline": iso_from_epoch(clock.deadline_wall or 0),
+                "timed_out": clock.is_overdue(),
+            }
+
     # -- paths -----------------------------------------------------------
     def producer_path(self, run: Run) -> Path:
         return self.runs_dir / run.run_id / f"attempt-{run.attempt}" / run.filename
@@ -326,6 +675,7 @@ class RunStore:
             runs = list(self._runs.values())
         for run in runs:
             with run.lock:
+                self._sync_clocks(run)
                 self._expire_producer_lease(run)
                 if (
                     run.is_terminal
@@ -338,7 +688,14 @@ class RunStore:
                     continue
                 run.producer_claimed = True
                 run.producer_claimed_at = time.monotonic()
+                # The main-container clock starts on the first dispatch.
+                self._start_clock(run.main_deadline, float(run.plan["main_timeout_s"]))
                 run.log("producer-dispatched", f"main container for attempt {run.attempt} started")
+                run.log(
+                    "timeout-started",
+                    f"attempt {run.attempt}: main deadline {iso_from_epoch(run.main_deadline.deadline_wall or 0)} "
+                    f"({run.main_deadline.timeout_s:g}s)",
+                )
                 return {
                     "run_id": run.run_id,
                     "attempt": run.attempt,
@@ -410,9 +767,19 @@ class RunStore:
             run.produced_path = str(path)
             run.produced_sha256 = disk_sha
             run.produced_bytes = disk_size
+            # The sidecar clock starts when the source file is registered.
+            self._start_clock(
+                run.sidecar_deadline, float(run.plan["sidecar_timeout_s"])
+            )
             run.log(
                 "produced",
                 f"{run.filename} written ({disk_size} bytes, sha256 {disk_sha[:12]}...)",
+            )
+            run.log(
+                "timeout-started",
+                f"attempt {run.attempt}: sidecar deadline "
+                f"{iso_from_epoch(run.sidecar_deadline.deadline_wall or 0)} "
+                f"({run.sidecar_deadline.timeout_s:g}s)",
             )
             return {"accepted": True, "reason": "registered"}
 
@@ -429,6 +796,7 @@ class RunStore:
         if run is None:
             return {"accepted": False, "reason": "unknown run"}
         with run.lock:
+            self._sync_clocks(run)
             if run.is_terminal or run.main_failed:
                 return {"accepted": False, "reason": "run already failed"}
             if not attempt_token or not secrets.compare_digest(
@@ -438,6 +806,9 @@ class RunStore:
             if run.main_exit_code is not None:
                 return {"accepted": False, "reason": "exit already recorded"}
             code = int(exit_code)
+            # The main-container clock ends when its exit is accepted; whether
+            # that exit was on time is recorded as a timeout span first.
+            self._sync_clocks(run)
             if code != 0:
                 self._fail_attempt(run, f"main container exited {code}", code)
                 return {"accepted": True, "phase": run.phase.value}
@@ -445,6 +816,7 @@ class RunStore:
                 self._fail_attempt(run, "main container exited 0 without a complete file", -1)
                 return {"accepted": True, "phase": run.phase.value}
             run.main_exit_code = 0
+            self._finish_clock(run.main_deadline)
             run.log("main-exit", "main container exited 0")
             if run.uploaded:
                 self._publish(run)
@@ -455,6 +827,12 @@ class RunStore:
             return {"accepted": True, "phase": run.phase.value}
 
     def _fail_attempt(self, run: Run, reason: str, code: int) -> None:
+        # Snapshot the timeouts *before* quarantining: once the file is gone the
+        # sidecar can no longer succeed, so its clock ends here. If it was past
+        # the deadline, that overrun stays on record.
+        self._sync_clocks(run)
+        self._finish_clock(run.main_deadline)
+        self._finish_clock(run.sidecar_deadline)
         run.main_failed = True
         run.main_exit_code = code
         run.upload_token = None
@@ -507,6 +885,7 @@ class RunStore:
             runs = list(self._runs.values())
         for run in runs:
             with run.lock:
+                self._sync_clocks(run)
                 self._expire_upload_lease(run)
                 if not self._sidecar_eligible(run):
                     continue
@@ -589,6 +968,7 @@ class RunStore:
         if run is None:
             return {"accepted": False, "phase": "missing", "reason": "unknown run"}
         with run.lock:
+            self._sync_clocks(run)
             # Identify a discarded attempt before the terminal check so the
             # reason is precise: an attempt-1 result arriving after attempt 2
             # published is "stale attempt", not merely "already terminal".
@@ -644,6 +1024,8 @@ class RunStore:
 
             run.uploaded = True
             run.last_upload_error = None
+            # The sidecar clock stops on a verified upload ("upload succeeded").
+            self._finish_clock(run.sidecar_deadline)
             run.log(
                 "upload-done",
                 f"sidecar delivered {job.expected_bytes} bytes to "
@@ -754,6 +1136,7 @@ class RunStore:
                     "accepted": False,
                     "reason": f"run is {run.phase.value}; rerun requires a failed main container",
                 }
+            self._sync_clocks(run)
             run.history.append(
                 {
                     "attempt": run.attempt,
@@ -761,12 +1144,27 @@ class RunStore:
                     "main_exit_code": run.main_exit_code,
                     "upload_attempts": run.upload_attempts,
                     "reason": run.last_upload_error or "main container failed",
+                    # The sealed attempt's timeline stays readable after the
+                    # rerun resets the live clocks.
+                    "timeouts": run.timeouts(),
+                    "published_sha256": run.published_sha256,
+                    "published_bytes": run.published_bytes,
                 }
             )
             run.log("superseded", f"attempt {run.attempt} sealed; rerun requested")
             new_plan = dict(run.plan)
             if plan_updates:
                 new_plan.update(plan_updates)
+            # The originally entered timeouts are kept on a rerun; the counters
+            # restart from them. Only an explicit plan update can change them.
+            main_timeout = _validate_timeout(
+                new_plan.get("main_timeout_s", run.main_deadline.timeout_s), "main container"
+            )
+            sidecar_timeout = _validate_timeout(
+                new_plan.get("sidecar_timeout_s", run.sidecar_deadline.timeout_s), "sidecar"
+            )
+            new_plan["main_timeout_s"] = main_timeout
+            new_plan["sidecar_timeout_s"] = sidecar_timeout
             # Re-arm the optional injected upload failure for the new attempt.
             new_plan["upload_fail_remaining"] = 1 if new_plan.get("upload_fail_once") else 0
             run.main_failed = False
@@ -793,6 +1191,10 @@ class RunStore:
             run.attempt += 1
             run.attempt_token = new_token()
             run.plan = new_plan
+            # Fresh clocks for the new attempt: the timeout value is the one
+            # originally entered (or updated), never the extra extension time.
+            run.main_deadline = _new_side_deadline(main_timeout)
+            run.sidecar_deadline = _new_side_deadline(sidecar_timeout)
             (self.runs_dir / run.run_id / f"attempt-{run.attempt}").mkdir(
                 parents=True, exist_ok=True
             )

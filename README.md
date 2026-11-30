@@ -18,6 +18,15 @@
 | 主容器失败立即可重跑 | 失败即进入 `main_failed`，`can_rerun=true`，`POST /runs/<id>/rerun` 新开 attempt |
 | 失败轮次文件不发布 | 主容器失败时把该 attempt 目录移入 `data/rejected/`，并删除暂存上传；发布目录永不写入 |
 | 迟到上传不能改新一轮状态/文件 | 每个 attempt 有独立 `attempt_token`，每次上传有独立 `upload_token`；结果必须回显两者，否则丢弃；发布文件按 `run+attempt` 分目录 |
+| 启动样例时为主容器、边车各设时限（秒） | 表单字段 `main_timeout_s` / `sidecar_timeout_s` 存入 plan；默认 300s / 180s |
+| 主容器从首次领任务计时，到退出回报被受理为止 | `claim_producer` 首次派发时启动主容器时钟；`main_exit` 受理时停止 |
+| 边车从源文件登记计到上传成功或主容器失败 | `register_produced` 启动边车时钟；校验通过的上传或主容器失败时停止；重传沿用原截止时刻 |
+| 网页给仍在计时的一侧追加秒数 | `POST /api/runs/<id>/timeout/extend`，每侧独立的“延期（秒）”按钮 |
+| 迟到的延期请求不能改到下一轮 | 只能延期当前 attempt；attempt 已封存或该侧已结束一律 409 |
+| 把截止延到将来就结束当前超时，再次越期另记一段 | 每次越期记一个 `span`（起/止/截止）；延期把截止推到未来即闭合当前 span，再越期开新 span |
+| 按轮次显示两侧是否超时及各段起止，无人打开网页也能查到 | 后台 ticker 每 0.5s 落盘越期状态；`GET /api/runs/<id>/timeouts` 与运行 JSON 的 `timeouts` 均可随时查询 |
+| 重跑按最初填写的时限重新计时，原轮记录留存 | `rerun` 用 plan 里的原始时限重建两个时钟，旧轮完整 `timeouts` 归档进 `history` |
+| 有超时记录的作业满足原有条件即可交付 | 超时只记录、不阻断；发布条件仍只看「本轮主容器成功 + 上传完整」，ticker 不会改 phase |
 
 ## 二、架构
 
@@ -52,6 +61,10 @@
    任何此时到达的上传结果都返回 `accepted=false`。
 5. **租约回收**：边车崩溃不回报时，120s 后上传租约到期，记失败并允许重新领取；主容器进程消失时
    180s 后生产者租约到期，任务可被健康 worker 重新领取。两种情况下旧 token 都立即失效。
+6. **时限与超时**：每侧一个 `SideDeadline`（本 attempt 的时限 + 截止时刻 + 延期累计 + 超时区段列表）。
+   截止时刻是墙钟 epoch，便于展示和跨进程延期。超时只是**观测记录**，不改变交付条件。
+   控制面后台 `ticker` 每 0.5s 调 `store.tick()`，把「刚越期」物化成区段并记 `timeout-overdue` 事件，
+   因此没人打开网页时记录也完整；任何读取路径也会先 `sync()` 一次，保证读到即正确。
 
 ## 三、启动
 
@@ -93,9 +106,18 @@ DRILL_DATA_DIR=./data .venv/bin/python -m app.worker_main --role sidecar  --api 
 见 `HANDOFF.md`（收尾核对）中的实测记录与命令输出摘要。测试命令：
 
 ```bash
-.venv/bin/python -m pytest tests -q          # 19 passed
-.venv/bin/python -m scripts.interleave_drill --seed 7   # 交错演练
+.venv/bin/python -m pytest tests -q          # 30 passed
+.venv/bin/python -m scripts.interleave_drill --seed 7   # 交错演练（含时限剧情）
 ```
+
+### 时限与超时（本轮新增）
+
+启动样例时填「主容器时限」「边车时限」（秒）。主容器从首次领到任务开始计时，到退出回报被受理；
+边车从源文件登记开始计时，到上传校验成功或主容器失败；补传不重开时钟。
+运行卡片按轮显示两侧状态、起止、剩余、已延时，以及每一段超时的起止；「历史轮次」保留已封存轮次的记录。
+仍在计时的一侧可点「延期（秒）」追加时间：截止被推到将来即结束当前超时，再越期会记新的一段；
+迟到的延期（轮次已封存/该侧已结束）返回 409，不会改到下一轮。重跑按最初填写的时限重新计时。
+超时只做记录，不阻断交付：条件满足即可发布下载。后台 ticker 保证无人打开网页时也会留下记录。
 
 ## 五、目录
 

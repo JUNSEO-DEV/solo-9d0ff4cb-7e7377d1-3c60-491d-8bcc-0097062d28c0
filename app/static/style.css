@@ -164,6 +164,52 @@ button.small { padding: 5px 10px; font-size: 13px; }
 }
 .run-meta b { color: var(--text); font-weight: 600; }
 .error-line { color: var(--warn); }
+.timeout-flag { color: var(--warn); font-weight: 600; }
+
+.timeout-box {
+  margin-top: 10px;
+  display: grid;
+  gap: 6px;
+  border-top: 1px dashed var(--line);
+  padding-top: 9px;
+}
+.timeout-head { color: var(--muted); font-size: 12px; letter-spacing: .4px; }
+.timeout-row {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 11px;
+  background: rgba(15,18,24,.45);
+}
+.timeout-row.timed_out { border-color: rgba(224,90,90,.55); }
+.timeout-row.running { border-color: rgba(90,169,224,.4); }
+.timeout-row.finished { border-color: rgba(47,191,113,.35); }
+.timeout-title { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.timeout-title .side { min-width: 48px; font-weight: 600; }
+.timeout-title .limit { color: var(--muted); margin-left: auto; }
+.timeout-title .limit b { color: var(--text); }
+.tstate { border-radius: 999px; padding: 1px 9px; font-size: 11.5px; border: 1px solid var(--line); }
+.tstate.pending { color: var(--muted); }
+.tstate.running { color: var(--info); border-color: rgba(90,169,224,.45); }
+.tstate.timed_out { color: var(--bad); border-color: rgba(224,90,90,.45); background: rgba(224,90,90,.12); }
+.tstate.finished { color: var(--ok); border-color: rgba(47,191,113,.4); }
+.timeout-detail { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.spans { margin: 5px 0 0; padding-left: 18px; color: var(--warn); font-size: 12px; }
+.spans li.open { color: var(--bad); }
+.extend { display: flex; gap: 8px; margin-top: 7px; align-items: center; }
+.extend input { width: 90px; padding: 5px 8px; }
+
+.run-history { margin-top: 11px; }
+.run-history summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.history-body { display: grid; gap: 7px; margin-top: 8px; }
+.history-attempt {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  background: rgba(15,18,24,.35);
+}
+.history-title { font-weight: 600; }
+.history-line { color: var(--muted); margin-top: 3px; }
 
 .run-actions { margin-top: 11px; display: flex; gap: 9px; flex-wrap: wrap; }
 

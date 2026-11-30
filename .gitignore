@@ -9,3 +9,6 @@ data/
 
 # Local env
 .env
+
+# Lint cache
+.ruff_cache/

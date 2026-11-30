@@ -23,6 +23,9 @@ const EVENT_KIND_LABEL = {
   "upload-ignored": "忽略迟到结果",
   "upload-retry-requested": "请求重传",
   "upload-lease-expired": "上传租约过期",
+  "timeout-started": "时限开始",
+  "timeout-extended": "延期",
+  "timeout-overdue": "超时",
   quarantine: "隔离失败文件",
   "staging-discarded": "丢弃暂存",
   state: "状态",
@@ -47,6 +50,27 @@ function fmtBytes(n) {
 function fmtSha(s) {
   return s ? s.slice(0, 12) + "…" : "—";
 }
+
+function fmtTime(iso) {
+  if (!iso) return "—";
+  // "2026-11-30T10:00:00Z" -> "11-30 10:00:00"
+  return `${iso.slice(5, 10)} ${iso.slice(11, 19)}`;
+}
+
+function fmtDuration(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+const TIMEOUT_STATUS = {
+  pending: { label: "未开始", cls: "pending" },
+  running: { label: "计时中", cls: "running" },
+  timed_out: { label: "已超时", cls: "timed_out" },
+  finished: { label: "已结束", cls: "finished" },
+};
 
 function toast(message, kind = "info") {
   let el = $(".toast");
@@ -153,6 +177,159 @@ function renderActions(run, box) {
   }
 }
 
+function renderTimeouts(box, run) {
+  const t = run.timeouts;
+  if (!t) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = "";
+
+  const head = document.createElement("div");
+  head.className = "timeout-head";
+  head.textContent = `第 ${t.attempt} 轮时限`;
+  box.appendChild(head);
+
+  const sides = [
+    ["main", "主容器"],
+    ["sidecar", "边车"],
+  ];
+  for (const [key, label] of sides) {
+    const side = t[key];
+    const status = TIMEOUT_STATUS[side.status] || { label: side.status, cls: "pending" };
+    const row = document.createElement("div");
+    row.className = `timeout-row ${status.cls}`;
+
+    const title = document.createElement("div");
+    title.className = "timeout-title";
+    title.innerHTML =
+      `<span class="side">${label}</span>` +
+      `<span class="tstate ${status.cls}">${status.label}</span>` +
+      `<span class="limit">时限 <b>${fmtDuration(side.timeout_s)}</b></span>`;
+    row.appendChild(title);
+
+    const detail = document.createElement("div");
+    detail.className = "timeout-detail";
+    const bits = [];
+    bits.push(`起 ${fmtTime(side.started)}`);
+    bits.push(`止 ${fmtTime(side.deadline)}`);
+    if (side.status === "running") bits.push(`剩余 ${fmtDuration(side.remaining_s)}`);
+    if (side.finished_at) bits.push(`结束于 ${fmtTime(side.finished_at)}`);
+    if (side.extension_s) bits.push(`已延时 ${fmtDuration(side.extension_s)}`);
+    detail.textContent = bits.join(" · ");
+    row.appendChild(detail);
+
+    if (side.spans && side.spans.length) {
+      const spans = document.createElement("ol");
+      spans.className = "spans";
+      side.spans.forEach((span, idx) => {
+        const li = document.createElement("li");
+        // A span that has no end but whose clock has stopped (the side later
+        // succeeded/failed) was an overrun that was never extended.
+        const stillOpen =
+          span.open && (side.status === "timed_out" || side.status === "running");
+        li.className = stillOpen ? "open" : "";
+        li.textContent =
+          `第 ${idx + 1} 段：${fmtTime(span.started)} → ` +
+          `${span.open ? (stillOpen ? "至今未结束" : "随本轮结束") : fmtTime(span.ended)}` +
+          `（截止 ${fmtTime(span.deadline)}）`;
+        spans.appendChild(li);
+      });
+      row.appendChild(spans);
+    }
+
+    const canExtend = side.status === "running" || side.status === "timed_out";
+    if (canExtend) {
+      const ext = document.createElement("div");
+      ext.className = "extend";
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "1";
+      input.step = "1";
+      input.value = "60";
+      input.setAttribute("aria-label", `${label}延期秒数`);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "small";
+      btn.textContent = "延期（秒）";
+      btn.addEventListener("click", async () => {
+        const seconds = Number(input.value);
+        if (!seconds || seconds <= 0) {
+          toast("延期秒数需为正数", "error");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const res = await api("POST", `/api/runs/${run.run_id}/timeout/extend`, {
+            side: key,
+            seconds,
+          });
+          toast(
+            res && res.timed_out
+              ? `${label}时限已加 ${seconds} 秒，仍未到期`
+              : `${label}时限已延长 ${seconds} 秒`,
+            res && res.timed_out ? "error" : "ok"
+          );
+          await refresh();
+        } catch (err) {
+          toast(err.message || String(err), "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      ext.append(btn, input);
+      row.appendChild(ext);
+    }
+    box.appendChild(row);
+  }
+}
+
+function renderHistory(details, run) {
+  const body = $(".history-body", details);
+  if (!run.history || !run.history.length) {
+    details.hidden = true;
+    return;
+  }
+  details.hidden = false;
+  body.innerHTML = "";
+  for (const attempt of run.history.slice().reverse()) {
+    const card = document.createElement("div");
+    card.className = "history-attempt";
+    const t = attempt.timeouts || {};
+    const timed = Boolean((t.main && t.main.spans && t.main.spans.length) ||
+      (t.sidecar && t.sidecar.spans && t.sidecar.spans.length));
+    const title = document.createElement("div");
+    title.className = "history-title";
+    title.textContent =
+      `第 ${attempt.attempt} 轮 · ${attempt.phase} · 退出码 ${attempt.main_exit_code}` +
+      `${timed ? " · 有超时记录" : ""}` +
+      `${attempt.published_sha256 ? " · 已发布" : ""}`;
+    card.appendChild(title);
+    for (const [key, label] of [["main", "主容器"], ["sidecar", "边车"]]) {
+      const side = t[key];
+      if (!side) continue;
+      const line = document.createElement("div");
+      line.className = "history-line";
+      const parts = [`${label}时限 ${fmtDuration(side.timeout_s)}`];
+      if (side.spans && side.spans.length) {
+        parts.push(
+          side.spans
+            .map(
+              (span) =>
+                `${fmtTime(span.started)}→${span.open ? "未结束" : fmtTime(span.ended)}`
+            )
+            .join("，")
+        );
+      } else {
+        parts.push("无超时");
+      }
+      line.textContent = parts.join(" · ");
+      card.appendChild(line);
+    }
+    body.appendChild(card);
+  }
+}
+
 function renderRun(run) {
   const tpl = $("#run-template").content.firstElementChild.cloneNode(true);
   tpl.dataset.phase = run.phase;
@@ -168,6 +345,7 @@ function renderRun(run) {
   bits.push(`<span>第 <b>${run.attempt}</b> 轮</span>`);
   bits.push(`<span>主容器退出码 <b>${run.main_exit_code ?? "—"}</b></span>`);
   bits.push(`<span>上传次数 <b>${run.upload_attempts}</b></span>`);
+  if (run.has_timeout_record) bits.push('<span class="timeout-flag">本轮/历史有超时记录</span>');
   if (run.produced_bytes) {
     bits.push(`<span>文件 <b>${fmtBytes(run.produced_bytes)}</b></span>`);
     bits.push(`<span>sha256 <b>${fmtSha(run.produced_sha256)}</b></span>`);
@@ -180,6 +358,9 @@ function renderRun(run) {
     err.textContent = `最近错误：${run.last_upload_error}`;
     meta.appendChild(err);
   }
+
+  renderTimeouts($(".timeout-box", tpl), run);
+  renderHistory($(".run-history", tpl), run);
 
   const actions = $(".run-actions", tpl);
   renderActions(run, actions);
@@ -236,6 +417,8 @@ $("#create-form").addEventListener("submit", async (ev) => {
     upload_delay: Number(fd.get("upload_delay") || 0),
     main_exit_code: Number(fd.get("main_exit_code") || 0),
     upload_fail_once: fd.get("upload_fail_once") === "on",
+    main_timeout_s: Number(fd.get("main_timeout_s") || 300),
+    sidecar_timeout_s: Number(fd.get("sidecar_timeout_s") || 180),
   };
   const btn = $("button[type=submit]", form);
   btn.disabled = true;

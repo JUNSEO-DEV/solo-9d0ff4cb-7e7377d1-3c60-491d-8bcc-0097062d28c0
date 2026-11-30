@@ -15,6 +15,8 @@ GET  /                              operator console (HTML)
 GET  /api/runs                      all runs as JSON
 POST /api/runs                      create a run (plan chosen in the UI)
 GET  /api/runs/<id>                 one run
+GET  /api/runs/<id>/timeouts        per-side timeout status + span history
+POST /api/runs/<id>/timeout/extend  add seconds to a live side's deadline
 POST /api/runs/<id>/main-exit       manual main-container exit (fallback)
 POST /api/runs/<id>/retry-upload    re-upload the original file after failure
 POST /api/runs/<id>/rerun           start a fresh attempt after main failure
@@ -75,6 +77,10 @@ def create_app(
         start_scheduler = os.environ.get("DRILL_SCHEDULER", "1") not in ("0", "false", "no")
     if start_scheduler:
         orchestrator.start()
+    else:
+        # Compose mode: producer/sidecar are separate services, but the deadline
+        # heartbeat still belongs to the control plane.
+        orchestrator.ensure_ticker()
 
     # -- helpers ---------------------------------------------------------
     def base_url() -> str:
@@ -126,6 +132,14 @@ def create_app(
         except (TypeError, ValueError):
             return jsonify({"error": "main_exit_code must be an integer"}), 400
         upload_fail_once = bool(body.get("upload_fail_once", False))
+        try:
+            main_timeout = float(body.get("main_timeout_s", 300))
+            sidecar_timeout = float(body.get("sidecar_timeout_s", 180))
+        except (TypeError, ValueError):
+            return jsonify({"error": "timeouts must be numbers of seconds"}), 400
+        for label, value in (("main_timeout_s", main_timeout), ("sidecar_timeout_s", sidecar_timeout)):
+            if not (0 < value <= 7 * 24 * 3600):
+                return jsonify({"error": f"{label} must be a positive number of seconds"}), 400
         plan = {
             "order": order,
             "main_delay": main_delay,
@@ -134,6 +148,8 @@ def create_app(
             "main_exit_code": main_exit,
             "upload_fail_once": upload_fail_once,
             "upload_fail_remaining": 1 if upload_fail_once else 0,
+            "main_timeout_s": main_timeout,
+            "sidecar_timeout_s": sidecar_timeout,
         }
         try:
             run = store.create_run(filename=filename, lines=lines, plan=plan)
@@ -145,6 +161,26 @@ def create_app(
     @app.get("/api/runs/<run_id>")
     def get_run(run_id: str):
         return json_run(run_or_404(run_id))
+
+    @app.get("/api/runs/<run_id>/timeouts")
+    def get_timeouts(run_id: str):
+        """Timeout view materialized on read, independent of any open page."""
+        report = store.timeout_report(run_id)
+        if report is None:
+            abort(404, description="unknown run")
+        return jsonify(report)
+
+    @app.post("/api/runs/<run_id>/timeout/extend")
+    def extend_timeout(run_id: str):
+        run_or_404(run_id)
+        body = request.get_json(silent=True) or {}
+        side = str(body.get("side", ""))
+        try:
+            seconds = body.get("seconds", body.get("add_s"))
+            result = store.extend_timeout(run_id, side, seconds)
+        except ValueError as exc:
+            return jsonify({"accepted": False, "reason": str(exc)}), 400
+        return jsonify(result), (200 if result.get("accepted") else 409)
 
     @app.post("/api/runs/<run_id>/main-exit")
     def manual_main_exit(run_id: str):
